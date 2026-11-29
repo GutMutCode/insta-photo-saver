@@ -1,0 +1,121 @@
+// content script와 service worker가 같이 쓰는 함수 모음.
+(() => {
+  // 저장 위치: 다운로드 폴더 아래의 하위 폴더 이름. 빈 문자열이면 다운로드 폴더에 바로 저장.
+  const SUBFOLDER = 'Instagram';
+  // 코멘트를 모아 두는 기록 파일 이름 (사진과 같은 폴더에 만들어진다).
+  const NOTES_FILE = '저장기록.md';
+
+  function parse(src) {
+    try {
+      return new URL(src);
+    } catch {
+      return null;
+    }
+  }
+
+  // 인스타그램 미디어 서버(CDN) 주소인지 확인한다.
+  // 예) https://scontent-icn2-1.cdninstagram.com/v/t51.82787-15/123_456_789_n.jpg?stp=...
+  function isMediaUrl(src) {
+    const url = parse(src);
+    if (!url || url.protocol !== 'https:') return false;
+    return /(^|\.)cdninstagram\.com$/.test(url.hostname) || /(^|\.)fbcdn\.net$/.test(url.hostname);
+  }
+
+  // 사진 주소를 비교용 키로 바꾼다. 같은 사진은 크기가 달라도 파일 이름이 같다.
+  // 예) .../t51.82787-15/123_456_789_n.jpg?stp=dst-jpg_e35_p1080x1080 -> 123_456_789_n.jpg
+  function mediaKey(src) {
+    const url = parse(src);
+    if (!url || !isMediaUrl(src)) return '';
+    return url.pathname.split('/').pop() || '';
+  }
+
+  // 프로필 사진 주소인지 확인한다 (경로의 종류 번호가 -19로 끝난다).
+  function isProfilePic(src) {
+    const url = parse(src);
+    return !!url && /\/t\d+\.\d+-19\//.test(url.pathname);
+  }
+
+  // 저장할 파일의 확장자
+  function extOf(src, kind) {
+    const url = parse(src);
+    const m = url && /\.(\w{2,5})$/.exec(url.pathname);
+    let ext = m ? m[1].toLowerCase() : '';
+    if (kind === 'video') return ext === 'mov' || ext === 'webm' ? ext : 'mp4';
+    // stp=dst-jpg_... 이면 서버가 그 형식으로 바꿔서 보낸다.
+    const dst = url && /dst-(jpg|jpeg|webp|png)/.exec(url.searchParams.get('stp') || '');
+    if (dst) ext = dst[1];
+    if (ext === 'jpeg') ext = 'jpg';
+    return ['jpg', 'png', 'webp', 'heic', 'gif'].includes(ext) ? ext : 'jpg';
+  }
+
+  // 게시물 정보를 모를 때 파일 이름으로 쓸 미디어 ID
+  function mediaId(src) {
+    const key = mediaKey(src).replace(/\.\w+$/, '');
+    return key ? key.slice(0, 80) : 'media';
+  }
+
+  // 파일 이름: 계정_게시물코드_순번.확장자 (게시물 정보를 못 찾으면 미디어 ID)
+  function fileName(target, meta) {
+    const clean = (s) => String(s).replace(/[^\w.-]/g, '_');
+    let name;
+    if (meta && meta.code) {
+      name = meta.handle ? `${clean(meta.handle)}_${clean(meta.code)}` : clean(meta.code);
+      if (meta.index) name += `_${clean(meta.index)}`;
+    } else {
+      name = clean(target.id);
+    }
+    return `${name}.${clean(target.ext)}`;
+  }
+
+  // 다운로드 폴더 기준 경로
+  function inFolder(file) {
+    return SUBFOLDER ? `${SUBFOLDER}/${file}` : file;
+  }
+
+  function formatDate(ms) {
+    const d = new Date(ms);
+    const p = (n) => String(n).padStart(2, '0');
+    return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
+  }
+
+  // 기록 파일 내용. records는 최신순 배열: { file, kind, note, handle, code, savedAt }
+  function buildNotesMarkdown(records) {
+    const lines = ['# Instagram 저장 기록', '', `${records.length}건 · 최신순`, ''];
+    for (const r of records) {
+      const who = r.handle ? ` · @${r.handle}` : '';
+      lines.push(`## ${formatDate(r.savedAt)}${who}`, '');
+      // 동영상은 링크로, 사진은 그림으로 넣는다.
+      if (r.kind === 'video') lines.push(`[▶ ${r.file}](${encodeURI(r.file)})`, '');
+      else lines.push(`![${r.file}](${encodeURI(r.file)})`, '');
+      for (const line of String(r.note).split(/\r?\n/)) lines.push(`> ${line}`.trimEnd());
+      lines.push('');
+      if (r.code) {
+        lines.push(`[원본 게시물](https://www.instagram.com/p/${r.code}/)`, '');
+      }
+    }
+    return lines.join('\n');
+  }
+
+  // UTF-8 문자열을 base64로 (data: 주소로 텍스트 파일을 저장할 때 쓴다).
+  function toBase64(text) {
+    const bytes = new TextEncoder().encode(text);
+    let bin = '';
+    for (let i = 0; i < bytes.length; i += 0x8000) {
+      bin += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+    }
+    return btoa(bin);
+  }
+
+  self.IPS = {
+    NOTES_FILE,
+    isMediaUrl,
+    mediaKey,
+    isProfilePic,
+    extOf,
+    mediaId,
+    fileName,
+    inFolder,
+    buildNotesMarkdown,
+    toBase64,
+  };
+})();
