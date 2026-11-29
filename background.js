@@ -60,22 +60,137 @@ function resolveTarget(req) {
   return { kind, url: req.url, file: IPS.fileName(target, req.meta) };
 }
 
-async function download(req) {
+// ---- 고화질 동영상 ----
+// 고화질(1080p)은 영상 파일과 소리 파일이 따로 온다. 화면에 보이지 않는 문서(offscreen.html)가
+// 둘을 받아 MP4 하나로 합쳐 blob: 주소로 넘겨주면, 그 주소를 내려받는다.
+const HD_TIMEOUT = 3 * 60 * 1000;
+const hdTabs = new Map(); // 작업 번호 -> 진행 상황을 알려 줄 탭
+let offscreenReady = null;
+
+function withTimeout(promise, ms, what) {
+  let timer;
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`${what} 시간이 너무 오래 걸립니다`)), ms);
+  });
+  return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
+}
+
+async function ensureOffscreen() {
+  if (await chrome.offscreen.hasDocument()) return;
+  if (!offscreenReady) {
+    offscreenReady = chrome.offscreen
+      .createDocument({
+        url: 'offscreen.html',
+        reasons: ['BLOBS'],
+        justification: '따로 온 영상과 소리를 MP4 하나로 합쳐 내려받을 수 있게 만든다.',
+      })
+      .finally(() => {
+        offscreenReady = null;
+      });
+  }
+  await offscreenReady;
+}
+
+// 내려받기가 끝날 때까지 기다린다.
+function waitDownload(id) {
+  return new Promise((resolve, reject) => {
+    const done = (fn, value) => {
+      chrome.downloads.onChanged.removeListener(onChanged);
+      fn(value);
+    };
+    const check = (state, error) => {
+      if (state === 'complete') done(resolve);
+      else if (state === 'interrupted') done(reject, new Error('내려받기가 중단됐습니다' + (error ? ` (${error})` : '')));
+    };
+    const onChanged = (delta) => {
+      if (delta.id === id && delta.state) check(delta.state.current, delta.error && delta.error.current);
+    };
+    chrome.downloads.onChanged.addListener(onChanged);
+    // 이미 끝났을 수도 있다.
+    chrome.downloads.search({ id }).then((list) => list[0] && check(list[0].state, list[0].error));
+  });
+}
+
+// 합친 파일을 메모리에서 치우고, 남은 일이 없으면 보이지 않는 문서를 닫는다.
+async function releaseBlob(url) {
+  try {
+    const left = await chrome.runtime.sendMessage({ target: 'ips-offscreen', type: 'ips-revoke', url });
+    if (left && !left.live && !left.active && !hdTabs.size) await chrome.offscreen.closeDocument();
+  } catch {}
+}
+
+// 고화질로 저장한다. 실패하면 오류를 던지고, 부른 쪽에서 한 파일짜리로 받는다.
+async function saveHd(hd, filename, job, tabId) {
+  if (hd.bytes > IPS.HIGH_QUALITY_MAX_BYTES) throw new Error('파일이 너무 큽니다');
+  hdTabs.set(job, tabId);
+  let blobUrl = '';
+  try {
+    await ensureOffscreen();
+    const made = await withTimeout(
+      chrome.runtime.sendMessage({
+        target: 'ips-offscreen',
+        type: 'ips-mux',
+        job,
+        video: hd.video,
+        audio: hd.audio,
+        bytes: hd.bytes,
+      }),
+      HD_TIMEOUT,
+      '고화질 받기',
+    );
+    if (!made || !made.ok) throw new Error((made && made.error) || '합치기 실패');
+    blobUrl = made.url;
+    const id = await chrome.downloads.download({ url: blobUrl, filename, conflictAction: 'overwrite', saveAs: false });
+    await withTimeout(waitDownload(id), 60 * 1000, '파일 쓰기');
+    return { id, w: made.info.video.width, h: made.info.video.height, size: made.size };
+  } finally {
+    hdTabs.delete(job);
+    releaseBlob(blobUrl); // 실패했을 때도 불러서, 남은 일이 없으면 보이지 않는 문서를 닫는다.
+  }
+}
+
+// 받는 동안의 진행 상황을 저장 버튼이 있는 탭으로 전한다.
+chrome.runtime.onMessage.addListener((msg) => {
+  if (!msg || msg.type !== 'ips-progress') return;
+  const tabId = hdTabs.get(msg.job);
+  if (tabId !== undefined && tabId !== null) {
+    chrome.tabs.sendMessage(tabId, { type: 'ips-progress', job: msg.job, loaded: msg.loaded, total: msg.total }).catch(() => {});
+  }
+});
+
+async function download(req, tabId) {
   req = { ...req, meta: cleanMeta(req.meta) };
   const target = resolveTarget(req);
   if (target.error) return { ok: false, error: target.error };
 
   let id;
-  try {
-    id = await chrome.downloads.download({
-      url: target.url,
-      filename: IPS.inFolder(target.file),
-      // 같은 파일은 같은 이름으로 덮어쓴다. 기록 파일의 링크가 어긋나지 않게 하기 위함.
-      conflictAction: 'overwrite',
-      saveAs: false,
-    });
-  } catch (err) {
-    return { ok: false, error: errorText(err) };
+  let video = null; // 동영상을 어떤 화질로 저장했는지 (버튼 옆에 알려 준다)
+  const hd = target.kind === 'video' ? IPS.cleanHd(req.hd) : null;
+  if (hd) {
+    try {
+      const saved = await saveHd(hd, IPS.inFolder(target.file), String(req.job || Date.now()), tabId);
+      id = saved.id;
+      video = { hd: true, w: saved.w, h: saved.h };
+    } catch (err) {
+      // 고화질을 받지 못하면 아래에서 한 파일짜리로 받는다.
+      video = { hd: false, reason: errorText(err) };
+    }
+  } else if (target.kind === 'video') {
+    video = { hd: false, reason: '' };
+  }
+
+  if (id === undefined) {
+    try {
+      id = await chrome.downloads.download({
+        url: target.url,
+        filename: IPS.inFolder(target.file),
+        // 같은 파일은 같은 이름으로 덮어쓴다. 기록 파일의 링크가 어긋나지 않게 하기 위함.
+        conflictAction: 'overwrite',
+        saveAs: false,
+      });
+    } catch (err) {
+      return { ok: false, error: errorText(err) };
+    }
   }
 
   const text = typeof req.note === 'string' ? req.note.trim() : '';
@@ -93,13 +208,14 @@ async function download(req) {
       return { ok: false, error: '파일은 저장했지만 코멘트를 기록하지 못했습니다: ' + errorText(err) };
     }
   }
-  return { ok: true, id, file: target.file };
+  return { ok: true, id, file: target.file, video };
 }
 
 // 사진·동영상 위의 저장 버튼
-chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (!msg || msg.type !== 'ips-download') return;
-  download({ kind: msg.kind, url: msg.url, meta: msg.meta, note: msg.note }).then(sendResponse);
+  const tabId = sender && sender.tab ? sender.tab.id : null;
+  download({ kind: msg.kind, url: msg.url, hd: msg.hd, job: msg.job, meta: msg.meta, note: msg.note }, tabId).then(sendResponse);
   return true; // 비동기 응답
 });
 
@@ -114,6 +230,6 @@ async function onMenuClicked(info, tab) {
     // content script가 없는 탭 (확장 프로그램을 새로고침한 뒤 페이지를 새로고침하지 않은 경우 등)
   }
   if (!payload) return null;
-  return download({ kind: payload.kind, url: payload.url, meta: payload.meta, note: '' });
+  return download({ kind: payload.kind, url: payload.url, hd: payload.hd, meta: payload.meta, note: '' }, tab.id);
 }
 chrome.contextMenus.onClicked.addListener(onMenuClicked);

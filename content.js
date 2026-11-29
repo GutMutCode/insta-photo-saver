@@ -29,6 +29,7 @@
       return {
         kind: it.kind === 'video' ? 'video' : 'photo',
         url: it.url,
+        hd: it.kind === 'video' ? IPS.cleanHd(it.hd) : null, // 고화질 동영상 (영상·소리가 따로 온다)
         keys: Array.isArray(it.keys) ? it.keys.filter((k) => typeof k === 'string' && k) : [],
       };
     });
@@ -156,6 +157,7 @@
       return {
         kind: found.item.kind,
         url: found.item.url,
+        hd: found.item.hd || null,
         meta: { handle: found.post.user || findHandle(el), code: found.post.code, index: String(found.index + 1) },
       };
     }
@@ -207,25 +209,72 @@
     return el && el.isConnected ? describe(el) : null;
   }
 
+  // ---- 버튼 옆 알림 ----
+  // 동영상을 어떤 화질로 받는지·받았는지 버튼 왼쪽에 잠깐 보여 준다.
+  const notes = new Map(); // 작업 번호 -> 알림 요소 (고화질을 받는 동안)
+
+  function showNote(btn, text, ms) {
+    const el = document.createElement('div');
+    el.className = 'ips-note';
+    el.setAttribute('role', 'status');
+    el.textContent = text;
+    document.body.appendChild(el);
+    const r = btn.getBoundingClientRect();
+    el.style.top = `${Math.max(4, r.top + r.height / 2 - el.offsetHeight / 2)}px`;
+    el.style.left = `${Math.max(4, r.left - el.offsetWidth - 8)}px`;
+    if (ms) setTimeout(() => el.remove(), ms);
+    return el;
+  }
+
+  // 저장 결과를 알림 글로
+  function videoNote(video) {
+    if (!video) return '';
+    if (video.hd) return `고화질로 저장 (${video.w}×${video.h})`;
+    if (video.reason) return '기본 화질로 저장 (고화질을 받지 못함)';
+    return '기본 화질로 저장';
+  }
+
+  chrome.runtime.onMessage.addListener((msg) => {
+    if (!msg || msg.type !== 'ips-progress') return;
+    const el = notes.get(msg.job);
+    if (el && msg.total > 0) el.textContent = `고화질 받는 중… ${Math.min(99, Math.floor((msg.loaded / msg.total) * 100))}%`;
+  });
+
   async function save(btn, payload, note) {
     if (!payload) return;
     btn.dataset.state = 'busy';
+    // 고화질 동영상은 받아서 합치느라 몇 초 걸리므로 진행 상황을 보여 준다.
+    const job = payload.hd ? `${Date.now()}-${Math.random().toString(36).slice(2)}` : '';
+    if (job) notes.set(job, showNote(btn, '고화질 받는 중…', 0));
+    const clearNote = () => {
+      if (!job) return;
+      notes.get(job).remove();
+      notes.delete(job);
+    };
     try {
       const res = await chrome.runtime.sendMessage({
         type: 'ips-download',
         kind: payload.kind,
         url: payload.url || '',
+        hd: payload.hd || null,
+        job,
         meta: payload.meta,
         note: note || '',
       });
+      clearNote();
       if (res && res.ok) {
         btn.title = BTN_TITLE;
         flash(btn, 'done', ICON_DONE);
+        const text = videoNote(res.video);
+        if (text) showNote(btn, text, 3500);
+        // 고화질을 받지 못한 까닭은 버튼에 마우스를 올리면 보인다.
+        if (res.video && res.video.reason) btn.title = `${BTN_TITLE}\n고화질을 받지 못한 까닭: ${res.video.reason}`;
       } else {
         btn.title = (res && res.error) || '저장에 실패했습니다.';
         flash(btn, 'fail', ICON_FAIL);
       }
     } catch (err) {
+      clearNote();
       // 확장 프로그램을 새로고침한 뒤에는 페이지도 새로고침해야 한다.
       btn.title = '페이지를 새로고침한 뒤 다시 시도하세요.';
       flash(btn, 'fail', ICON_FAIL);

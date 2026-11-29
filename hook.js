@@ -57,6 +57,67 @@
     return best;
   }
 
+  // 고화질 동영상. 한 파일짜리 MP4는 가로 720까지만 오고, 그보다 높은 화질(1080p)은
+  // video_dash_manifest(XML)에 영상만 든 파일과 소리만 든 파일의 주소로 따로 적혀 있다.
+  // 한 파일짜리보다 화질이 높을 때만 { video, audio, w, h, bytes }를 돌려준다. (합치기는 mux.js)
+  const attrRe = {};
+  function attr(head, name) {
+    // 앞에 빈칸이 있어야 한다: width가 bandwidth에 걸리지 않도록.
+    const re = attrRe[name] || (attrRe[name] = new RegExp('\\s' + name + '="([^"]*)"'));
+    const m = re.exec(head);
+    return m ? m[1] : '';
+  }
+  function bestDash(node, plain) {
+    const xml = node.video_dash_manifest;
+    if (typeof xml !== 'string' || xml.indexOf('<Representation') === -1) return null;
+    let video = null;
+    let audio = null;
+    let hasAudio = node.has_audio === true; // 소리가 있는 동영상인지
+    for (const set of xml.split('<AdaptationSet').slice(1)) {
+      const type = attr(set.slice(0, set.indexOf('>')), 'contentType');
+      if (type === 'audio') hasAudio = true;
+      for (const rep of set.split('<Representation').slice(1)) {
+        const head = rep.slice(0, rep.indexOf('>'));
+        const mime = attr(head, 'mimeType');
+        if (mime.startsWith('audio/')) hasAudio = true;
+        const base = /<BaseURL>([^<]+)<\/BaseURL>/.exec(rep);
+        const url = base ? base[1].trim().replace(/&amp;/g, '&') : '';
+        if (!/^https:\/\//.test(url)) continue;
+        const bw = Number(attr(head, 'bandwidth')) || 0;
+        const bytes = Number(attr(head, 'FBContentLength')) || 0;
+        if (type === 'video' && mime === 'video/mp4') {
+          const w = Number(attr(head, 'width')) || 0;
+          const h = Number(attr(head, 'height')) || 0;
+          // 가장 큰 것, 크기가 같으면 가장 널리 재생되는 H.264(avc1), 그다음 전송량이 많은 것
+          const avc = attr(head, 'codecs').startsWith('avc1') ? 1 : 0;
+          const better =
+            !video ||
+            w * h > video.w * video.h ||
+            (w * h === video.w * video.h && (avc > video.avc || (avc === video.avc && bw > video.bw)));
+          if (better) video = { url, w, h, bw, bytes, avc };
+        } else if (type === 'audio' && mime === 'audio/mp4') {
+          if (!audio || bw > audio.bw) audio = { url, bw, bytes };
+        }
+      }
+    }
+    if (!video || !video.w || !video.h) return null;
+    // 소리가 있는 동영상인데 쓸 수 있는 소리 파일 주소를 못 찾았으면 쓰지 않는다 (소리 없는 파일이 저장되면 안 된다).
+    // 목록에 소리 항목이 아예 없으면 소리 없는 동영상이다 (한 파일짜리 MP4에도 소리가 없다). 그때는 영상만 받는다.
+    if (!audio && hasAudio) return null;
+    // 한 파일짜리보다 화질이 높은지. 로그아웃 화면의 데이터에는 한 파일짜리의 크기가 없어서,
+    // 그때는 한 파일짜리의 한도(짧은 변 720)를 기준으로 삼는다.
+    const short = Math.min(video.w, video.h);
+    const isBetter = plain && plain.w && plain.h ? video.w * video.h > plain.w * plain.h : short > 720;
+    if (!isBetter) return null;
+    return {
+      video: video.url,
+      audio: audio ? audio.url : '',
+      w: video.w,
+      h: video.h,
+      bytes: video.bytes + (audio ? audio.bytes : 0),
+    };
+  }
+
   // 화면의 사진·썸네일과 짝짓는 데 쓸 파일 이름들
   function keysOf(node) {
     const keys = new Set();
@@ -79,7 +140,12 @@
     const img = bestImage(node);
     const vid = bestVideo(node);
     const keys = keysOf(node);
-    if (vid) return { kind: 'video', url: vid.url, w: vid.w, h: vid.h, keys };
+    if (vid) {
+      const item = { kind: 'video', url: vid.url, w: vid.w, h: vid.h, keys };
+      const hd = bestDash(node, vid);
+      if (hd) item.hd = hd;
+      return item;
+    }
     if (img) return { kind: 'photo', url: img.url, w: img.w, h: img.h, keys };
     return null;
   }
@@ -123,6 +189,21 @@
 
   const count = (post) => post.items.filter(Boolean).length;
 
+  // 같은 사진·동영상의 새 정보(a)와 전에 받은 정보(b) 중 더 자세한 쪽을 고른다.
+  // 프로필 격자용 요약 데이터에는 동영상인데도 썸네일 사진만 들어 있는 경우가 있어서,
+  // 나중에 온 요약이 먼저 온 자세한 정보를 덮어쓰면 동영상이 사진으로 저장된다.
+  function richer(a, b) {
+    if (!a || !b) return a || b;
+    let pick = a; // 같은 수준이면 새로 온 쪽 (주소가 더 새것이다)
+    if (a.kind !== b.kind) pick = a.kind === 'video' ? a : b;
+    else if (a.kind === 'video' && !a.hd && b.hd) pick = b;
+    const other = pick === a ? b : a;
+    const keys = new Set(pick.keys);
+    for (const k of other.keys) keys.add(k);
+    pick.keys = Array.from(keys);
+    return pick;
+  }
+
   function send(list) {
     if (list.length) window.postMessage({ source: 'ips-hook', posts: list }, location.origin);
   }
@@ -135,6 +216,7 @@
       const old = posts.get(p.code);
       // 같은 게시물이 요약된 모양으로 다시 오면 더 자세한 쪽을 남긴다.
       if (old && count(old) > count(p)) continue;
+      if (old && old.items.length === p.items.length) p.items = p.items.map((it, i) => richer(it, old.items[i]));
       if (!p.user && old) p.user = old.user;
       posts.delete(p.code);
       posts.set(p.code, p);

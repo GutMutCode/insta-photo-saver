@@ -4,6 +4,19 @@
   const SUBFOLDER = 'Instagram';
   // 코멘트를 모아 두는 기록 파일 이름 (사진과 같은 폴더에 만들어진다).
   const NOTES_FILE = '저장기록.md';
+  // 동영상을 고화질(1080p)로 받을지. 고화질은 영상과 소리가 따로 와서 확장 프로그램이 하나로 합친다.
+  // false로 바꾸면 항상 한 파일짜리 MP4(가로 720까지, H.264)로 받는다.
+  const HIGH_QUALITY_VIDEO = true;
+  // 고화질로 받을 최대 크기. 이보다 크면 한 파일짜리로 받는다 (합칠 때 파일 전체를 메모리에 올리기 때문).
+  const HIGH_QUALITY_MAX_BYTES = 1024 * 1024 * 1024;
+
+  // 고화질 동영상 정보가 쓸 수 있는 모양인지 확인하고 필요한 값만 남긴다.
+  function cleanHd(hd) {
+    if (!HIGH_QUALITY_VIDEO || !hd || typeof hd !== 'object') return null;
+    if (!isMediaUrl(hd.video) || (hd.audio && !isMediaUrl(hd.audio))) return null;
+    const num = (v) => (Number.isFinite(Number(v)) && Number(v) > 0 ? Math.round(Number(v)) : 0);
+    return { video: hd.video, audio: hd.audio || '', w: num(hd.w), h: num(hd.h), bytes: num(hd.bytes) };
+  }
 
   function parse(src) {
     try {
@@ -108,6 +121,8 @@
 
   self.IPS = {
     NOTES_FILE,
+    HIGH_QUALITY_MAX_BYTES,
+    cleanHd,
     isMediaUrl,
     mediaKey,
     isProfilePic,
